@@ -1,0 +1,137 @@
+name: setup-nix
+description: Installs a hash pinned Nix or Lix release as a multi-user (daemon) install
+
+inputs:
+  implementation:
+    description: Impl. to install (nix or lix)
+    required: true
+  version:
+    description: Release version
+    required: true
+  sha256:
+    description: SHA-256 hash of <implementation>-<version>-<system>.tar.xz
+    required: true
+  system:
+    description: Nix system (x86_64-linux or aarch64-linux, auto-detected)
+    required: false
+    default: ""
+  extra-conf:
+    description: Extra lines appended to /etc/nix/nix.conf
+    required: false
+    default: ""
+  build-users:
+    description: Number of nixbld users to create
+    required: false
+    default: "32"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NIX_IMPLEMENTATION: ${{ inputs.implementation }}
+        NIX_VERSION: ${{ inputs.version }}
+        NIX_SHA256: ${{ inputs.sha256 }}
+        NIX_SYSTEM: ${{ inputs.system }}
+        NIX_EXTRA_CONF: ${{ inputs.extra-conf }}
+        NIX_BUILD_USERS: ${{ inputs.build-users }}
+      run: |
+        set -euo pipefail
+        impl="$NIX_IMPLEMENTATION"
+        ver="${NIX_VERSION#v}"
+        case "$impl" in
+          nix) base="https://releases.nixos.org/nix" ;;
+          lix) base="https://releases.lix.systems/lix" ;;
+          *) echo "implementation must be nix or lix, got: $impl" >&2; exit 1 ;;
+        esac
+        if [[ "$(uname -s)" != Linux ]]; then
+          echo "Only Linux runners are supported" >&2; exit 1
+        fi
+        system="$NIX_SYSTEM"
+        if [[ -z "$system" ]]; then
+          case "${RUNNER_ARCH:-$(uname -m)}" in
+            X64|x86_64|amd64)    system=x86_64-linux ;;
+            ARM64|aarch64|arm64) system=aarch64-linux ;;
+            *) echo "Unsupported arch: ${RUNNER_ARCH:-$(uname -m)}" >&2; exit 1 ;;
+          esac
+        fi
+
+        name="$impl-$ver-$system"
+        archive="$RUNNER_TEMP/$name.tar.xz"
+        curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$base/$impl-$ver/$name.tar.xz"
+        echo "$NIX_SHA256  $archive" | sha256sum --check
+        tar -xJf "$archive" -C "$RUNNER_TEMP"
+        rm -f "$archive"
+        dist="$RUNNER_TEMP/$name"
+
+        pkgs=("$dist"/store/*-"$impl-$ver")
+        certs=("$dist"/store/*-nss-cacert-*)
+        if [[ ${#pkgs[@]} -ne 1 || ! -x "${pkgs[0]}/bin/nix-daemon" || ${#certs[@]} -ne 1 ]]; then
+          echo "Unexpected tarball layout in $dist" >&2; exit 1
+        fi
+        pkg="/nix/store/${pkgs[0]##*/}"
+        cacert="/nix/store/${certs[0]##*/}"
+
+        getent group nixbld >/dev/null || sudo groupadd --system nixbld
+        for i in $(seq 1 "$NIX_BUILD_USERS"); do
+          id "nixbld$i" >/dev/null 2>&1 || sudo useradd --system --no-create-home \
+            --home-dir /var/empty --shell /usr/sbin/nologin \
+            --gid nixbld --groups nixbld --comment "Nix build user $i" "nixbld$i"
+        done
+
+        sudo install -d -m 0755 /nix /nix/var /nix/var/nix /etc/nix
+        sudo install -d -m 1775 -g nixbld /nix/store
+        sudo cp -RP --preserve=mode,timestamps "$dist"/store/* /nix/store/
+        sudo "$pkg/bin/nix-store" --load-db < "$dist/.reginfo"
+        sudo "$pkg/bin/nix-env" --profile /nix/var/nix/profiles/default --install "$pkg" "$cacert"
+        rm -rf "$dist"
+
+        profile=/nix/var/nix/profiles/default
+        certfile="$profile/etc/ssl/certs/ca-bundle.crt"
+        {
+          echo "build-users-group = nixbld"
+          echo "experimental-features = nix-command flakes"
+          echo "max-jobs = auto"
+          # use the tarball's pinned cacert instead of the runner image's
+          echo "ssl-cert-file = $certfile"
+          if [[ -n "$NIX_EXTRA_CONF" ]]; then printf '%s\n' "$NIX_EXTRA_CONF"; fi
+        } | sudo tee /etc/nix/nix.conf >/dev/null
+
+        # shared unit instead of the packaged ones since lix' socket unit needs a newer systemd than ubuntu ships
+        sudo install -d -m 0755 /nix/var/nix/daemon-socket
+        if [[ -d /run/systemd/system ]]; then
+          {
+            echo "[Unit]"
+            echo "Description=$impl daemon (setup-nix)"
+            echo "RequiresMountsFor=/nix/store"
+            echo "[Service]"
+            echo "ExecStart=$profile/bin/nix-daemon"
+            echo "KillMode=process"
+            echo "LimitNOFILE=1048576"
+            echo "TasksMax=1048576"
+            echo "Delegate=yes"
+          } | sudo tee /etc/systemd/system/nix-daemon.service >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl start nix-daemon.service
+        else
+          sudo sh -c "nohup '$profile/bin/nix-daemon' >'$RUNNER_TEMP/nix-daemon.log' 2>&1 &"
+        fi
+
+        echo "NIX_SSL_CERT_FILE=$certfile" >> "$GITHUB_ENV"
+        echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+        echo "$profile/bin" >> "$GITHUB_PATH"
+
+        for _ in $(seq 1 50); do
+          if NIX_REMOTE=daemon "$profile/bin/nix-store" --store daemon -q --hash "$pkg" >/dev/null 2>&1; then
+            "$profile/bin/nix" --version
+            exit 0
+          fi
+          sleep 0.2
+        done
+        echo "nix-daemon did not come up" >&2
+        if [[ -d /run/systemd/system ]]; then
+          sudo systemctl status --no-pager nix-daemon.service >&2 || true
+        elif [[ -f "$RUNNER_TEMP/nix-daemon.log" ]]; then
+          cat "$RUNNER_TEMP/nix-daemon.log" >&2
+        fi
+        exit 1
